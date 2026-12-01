@@ -8,22 +8,17 @@ on:
     - cron: '17 */6 * * *'
   workflow_dispatch: {}
 
-permissions:
-  contents: write   # 取得したデータを commit するため
-  pages: write      # GitHub Pages に公開するため
-  id-token: write
-
 concurrency:
   group: deploy
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  # 1) データを取り直し、変わっていれば commit して、公開用のファイルをまとめる
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -42,9 +37,20 @@ jobs:
             git commit -m "データ更新 $(date -u +'%Y-%m-%d %H:%M UTC')"
             git push
           fi
-      - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
           path: public
+
+  # 2) GitHub Pages に公開する（公式のテンプレートと同じく、別のジョブに分ける）
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v4
