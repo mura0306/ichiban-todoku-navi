@@ -195,7 +195,7 @@ const EX = {
     dep: (r, a) => r.fix('USD', 0, a + 'の入金（無料）') },
   kraken: { full: 'Kraken（取引所）', c: 'US', ln: true, lnFee: () => P.krLN,
     src: 'https://www.kraken.com/pro/fees', unv: ['ACH入出金の手数料', 'BTC以外の出金手数料'],
-    inp: r => { r.fix('USD', 0, '銀行からACH入金（手数料は未確認）'); return 1440; },
+    inp: r => { r.fix('USD', 0, '銀行からACH入金（手数料は未確認）'); r.tu('KrakenのACH入金'); return 1440; },
     out: r => { r.fix('USD', 0, 'ACHで銀行へ出金（手数料は未確認）'); r.tu('KrakenのACH出金'); return 2880; },
     trade: () => P.krTrade, tradeLabel: () => 'Kraken Pro',
     send: (r, a) => a === 'BTC' ? r.fix('BTC', 0.000015, 'KrakenのBTC出金手数料') : r.fix('USD', netUSD(a), 'ネットワーク手数料（Krakenが徴収・金額は未確認）'),
@@ -431,6 +431,52 @@ const SPREAD_DEF = {
   KR: { BTC: 0.03, ETH: 0.05, XRP: 0.05, SOL: 0.1, USDT: 0.05 },
 };
 let SPREAD_LIVE = {};
+let BTC_BOOKS = {};
+const BTC_BOOK_EXCHANGES = new Set(['cb', 'bitbank', 'upbit']);
+const BTC_BOOK_MAX_AGE = 12 * 60 * 60 * 1000; // 定期更新の2回分
+const exchangeName = key => EX[key].full.replace(/（.*）/, '');
+
+function btcBookFill(k, side, amount) {
+  const book = BTC_BOOKS[k];
+  const age = book ? Date.now() - Date.parse(book.updatedAt) : NaN;
+  if (!(age >= -60000 && age <= BTC_BOOK_MAX_AGE) || !Array.isArray(book[side])) return null;
+  let remaining = amount, output = 0;
+  for (const [price, qty] of book[side]) {
+    const capacity = side === 'asks' ? price * qty : qty;
+    const used = Math.min(remaining, capacity);
+    output += side === 'asks' ? used / price : used * price;
+    remaining -= used;
+    if (remaining === 0) return { output, updatedAt: book.updatedAt };
+  }
+  return null;
+}
+
+function useBtcBook(r, k, buying) {
+  const cur = fiat(EX[k].c);
+  const takerPct = EX[k].trade('BTC');
+  const amount = buying ? r.amt / (1 + takerPct / 100) : r.amt;
+  const fill = btcBookFill(k, buying ? 'asks' : 'bids', amount);
+  if (!fill) {
+    r.unk.add(exchangeName(k) + 'のBTC板（取得不可・期限切れ・板の数量不足のいずれか）');
+    r.bookFallback = true;
+    return false;
+  }
+  if (buying) minCheck(r, k, '発行', 'BTC', fill.output);
+  const valueBefore = toUSD(r.asset, amount);
+  if (buying) r.fix(cur, r.amt - amount, 'BTCの購入手数料');
+  r.asset = buying ? 'BTC' : cur;
+  r.amt = fill.output;
+  r.xfers = (r.xfers || 0) + 1;
+  r.cur.btcTrade = {
+    avg: buying ? amount / fill.output : fill.output / amount,
+    currency: cur,
+    updatedAt: fill.updatedAt,
+    valueChange: toUSD(r.asset, r.amt) - valueBefore,
+  };
+  r.usedBtcBook = true;
+  if (!buying) r.pct(takerPct, 'BTCの売却手数料');
+  return true;
+}
 function spreadOf(k, a) {
   const ex = EX[k];
   if (!ex || ex.mint || !SPREAD_DEF[ex.c]) return null;
@@ -444,6 +490,7 @@ function spreadOf(k, a) {
 function spreadCost(r, k, a) { const sp = spreadOf(k, a); if (sp && sp.v > 0) r.pct(sp.v, sp.label); }
 function buy(r, k, a) {
   const ex = EX[k];
+  if (a === 'BTC' && BTC_BOOK_EXCHANGES.has(k) && r.amt > 0 && useBtcBook(r, k, true)) return;
   minCheck(r, k, '発行', a, fromUSD(a, toUSD(r.asset, r.amt)));
   r.conv(a, ex.trade(a), ex.mint ? 'JPYCを発行（1円＝1JPYC・手数料無料）' : (a === 'USDC' && k === 'cb' ? 'USD→USDCに交換（1:1・無料）' : a + 'を購入' + (ex.tradeLabel ? `（${ex.tradeLabel(a)}）` : '（売買コスト）')));
   spreadCost(r, k, a);
@@ -451,6 +498,7 @@ function buy(r, k, a) {
 function sell(r, k) {
   const ex = EX[k], a = r.asset;
   minCheck(r, k, '償還', a, r.amt);
+  if (!r.blocked && a === 'BTC' && BTC_BOOK_EXCHANGES.has(k) && r.amt > 0 && useBtcBook(r, k, false)) return;
   spreadCost(r, k, a);
   r.conv(fiat(ex.c), ex.trade(a), ex.mint ? '日本円に償還（1:1・手数料無料）' : (a === 'USDC' && k === 'cb' ? 'USDC→USDに交換（1:1・無料）' : a + 'を売却' + (ex.tradeLabel ? `（${ex.tradeLabel(a)}）` : '（売買コスト）')));
 }
@@ -459,13 +507,23 @@ function withdraw(r, k, who) {
   bankNode(r, who, ex.c);
   const t = ex.out(r); r.min += t; r.cur.timeLabel = '出金・着金 ' + human(t);
 }
+// 他社への直接送付と韓国取引所の外部送付・入庫は相手先や名義の確認が必要。
+function checkTransfer(r, sender, recipient) {
+  if ((sender && recipient && sender !== recipient) ||
+      [sender, recipient].some(key => key && EX[key].c === 'KR')) {
+    r.transferUnverified = true;
+  }
+}
+
 function netHop(r, a, exKey) {
   if (a === 'BTC') r.need(r.amt * 1e8 >= 546, 'ビットコインのオンチェーン送金は546sats未満だと送れない（ダスト制限）');
   const bm = blockMin(a);
   r.node('⛓️', chainName(a) + '（ブロックチェーン）', 'net', bm, '1回の承認 ' + human(bm));
   if (a !== 'BTC') r.tu(chainName(a) + 'の承認時間');
-  if (exKey) EX[exKey].send(r, a);
-  else r.fix('USD', netUSD(a), 'ネットワーク手数料' + (a === 'BTC' ? '（マイナーへ）' : a === 'USDC' && USDC_CHAIN !== 'ETH' ? '（未確認）' : ''));
+  if (exKey) {
+    r.tu(exchangeName(exKey) + 'の暗号資産の出庫処理時間');
+    EX[exKey].send(r, a);
+  } else r.fix('USD', netUSD(a), 'ネットワーク手数料' + (a === 'BTC' ? '（マイナーへ）' : a === 'USDC' && USDC_CHAIN !== 'ETH' ? '（未確認）' : ''));
 }
 function finishFiat(r, R) {
   if (r.asset !== R) r.conv(R, bankSpread(r.cur.place), bankSpreadLabel(r.cur.place));
@@ -478,7 +536,7 @@ function senderToCarrier(r, S, A, X) {
     bankNode(r, '送る人', A); toEx(r, k); buy(r, k, X); return k;
   }
   const ks = RAMP[A][S], kx = RAMP[A][X]; if (!ks || !kx) return false;
-  walletNode(r, '送る人', S); netHop(r, S, null);
+  walletNode(r, '送る人', S); netHop(r, S, null); checkTransfer(r, null, ks);
   r.node('🏢', EX[ks].full, A); r.uses.add(ks); EX[ks].dep(r, S); sell(r, ks);
   if (ks !== kx) { withdraw(r, ks, '送る人'); toEx(r, kx); }
   buy(r, kx, X); return kx;
@@ -491,7 +549,7 @@ function carrierToRecipient(r, X, B, R) {
   else {
     const ky = RAMP[B][R]; if (!ky) return false;
     if (ky !== kx) { withdraw(r, kx, '受け取る人'); toEx(r, ky); }
-    buy(r, ky, R); if (ky !== 'jpyc') netHop(r, R, ky); walletNode(r, '受け取る人', R, B);
+    buy(r, ky, R); if (ky !== 'jpyc') { netHop(r, R, ky); checkTransfer(r, ky, null); } walletNode(r, '受け取る人', R, B);
   }
   personR(r, B); return true;
 }
@@ -499,14 +557,14 @@ function senderToBank(r, S, A) {
   personS(r, A);
   if (isFiat(S)) { bankNode(r, '送る人', A); return true; }
   const ks = RAMP[A][S]; if (!ks) return false;
-  walletNode(r, '送る人', S); netHop(r, S, null);
+  walletNode(r, '送る人', S); netHop(r, S, null); checkTransfer(r, null, ks);
   r.node('🏢', EX[ks].full, A); r.uses.add(ks); EX[ks].dep(r, S); sell(r, ks);
   withdraw(r, ks, '送る人'); return true;
 }
 function bankToRecipient(r, B, R) {
   if (isFiat(R)) { finishFiat(r, R); personR(r, B); return true; }
   const ky = RAMP[B][R]; if (!ky) return false;
-  toEx(r, ky); buy(r, ky, R); if (ky !== 'jpyc') netHop(r, R, ky); walletNode(r, '受け取る人', R, B); personR(r, B); return true;
+  toEx(r, ky); buy(r, ky, R); if (ky !== 'jpyc') { netHop(r, R, ky); checkTransfer(r, ky, null); } walletNode(r, '受け取る人', R, B); personR(r, B); return true;
 }
 
 // ===== ルート =====
@@ -543,6 +601,9 @@ function bankOpts(c, side) {
   if (sel) { const b = L.find(x => x.id === sel); return b && ok.includes(b) ? [b] : []; }
   return ok;
 }
+const referenceRoute = x => !!(x.run.transferUnverified || x.run.bookFallback || x.unverified);
+const compareRoutes = (a, b) => (!!a.dead - !!b.dead) || (referenceRoute(a) - referenceRoute(b)) || (b.outUSD - a.outUSD);
+const compareTimes = (a, b) => (!!a.tunk.length - !!b.tunk.length) || (a.min - b.min);
 function buildRoutes(S, A, R, B, amt) {
   const list = [], na = [];
   ROUTE_IDS().forEach(id => {
@@ -567,15 +628,13 @@ function buildRoutes(S, A, R, B, amt) {
       const res = buildRoutesOnce(S, A, R, B, amt, id);
       if (!firstNa) firstNa = res.na;
       const x = res.list[0];
-      const small = toUSD(S, amt) * rate.fx.JPY < 10000;
-      const unk = y => small && y.run.unknownMin ? 1 : 0;
-      if (x && (!best || (best.dead && !x.dead) || (best.dead === x.dead && (unk(x) < unk(best) || (unk(x) === unk(best) && x.outUSD > best.outUSD))))) best = x;
+      if (x && (!best || compareRoutes(x, best) < 0)) best = x;
     }));
     pairs.forEach((v, i) => { RAMP[v.c][v.a] = saved[i]; });
     BANK_PICK = {};
     if (best) list.push(best); else if (firstNa) firstNa.forEach(n => { if (!na.includes(n)) na.push(n); });
   });
-  list.sort((a, b) => (!!a.dead - !!b.dead) || (!!a.unverified - !!b.unverified) || (b.outUSD - a.outUSD));
+  list.sort(compareRoutes);
   return { list, na };
 }
 function buildRoutesOnce(S, A, R, B, amt, only) {
@@ -668,6 +727,7 @@ function buildRoutesOnce(S, A, R, B, amt, only) {
     if (sendEx === false) { na.push(`${cname}：${C[A].n}で${aname(S)}を${c.short}に換えられる業者を想定していません${NA_WHY[A + '.' + X] || ''}`); return; }
     if (sendEx === 'jpyc') walletNode(r, '送る人', X);
     netHop(r, X, sendEx === 'jpyc' ? null : sendEx);
+    checkTransfer(r, sendEx, R === X ? null : RAMP[B][X]);
     if (!carrierToRecipient(r, X, B, R)) { na.push(`${cname}：${C[B].n}で${c.short}を${aname(R)}に換えられる業者を想定していません${NA_WHY[B + '.' + X] || ''}`); return; }
     let note = c.note + exNotes(r);
     if (X === 'USDC' && USDC_CHAIN === 'ETH') note += ' 日本の取引所（SBI VCトレード）はUSDCをイーサリアムで入出庫する想定のため、ガス代はイーサリアムで計算しています。';
@@ -686,19 +746,20 @@ function buildRoutesOnce(S, A, R, B, amt, only) {
       const k = RAMP[A].BTC;
       if (!k) { na.push(`ビットコイン（ライトニング）：${C[A].n}で${aname(S)}をBTCに換えられる業者を想定していません`); return; }
       bankNode(r, '送る人', A); toEx(r, k); buy(r, k, 'BTC');
-      if (EX[k].ln) r.node('⚡', 'ライトニングネットワーク', 'net', 0.05, '数秒').pct(EX[k].lnFee ? EX[k].lnFee() : P.exLN, `${EX[k].full.replace(/（.*）/, '')}のライトニング送金手数料` + (k === 'kraken' || k === 'strike' ? '' : '（未確認）'));
+      if (EX[k].ln) r.node('⚡', 'ライトニングネットワーク', 'net', 0.05, '数秒').pct(EX[k].lnFee ? EX[k].lnFee() : P.exLN, `${EX[k].full.replace(/（.*）/, '')}のライトニング送金手数料` + (k === 'kraken' || k === 'strike' ? '' : '（未確認）')).tu('ライトニングの出庫・送金時間');
       else {
         netHop(r, 'BTC', k);
         r.need(r.amt * 1e8 >= P.boltzMin, `オンチェーン→LNのスワップは最低${P.boltzMin.toLocaleString()} sats`); r.node('🔄', 'スワップ（オンチェーン→LN）', 'net', 30, 'スワップ待ち').pct(P.boltzSub, 'スワップ手数料（Boltz' + (AUTO.has('boltzSub') ? '・自動取得' : '・未確認') + '）').tu('スワップにかかる時間');
         r.node('⚡', 'ライトニングネットワーク', 'net', 0.05, '数秒').pct(P.lnPct, '経路の手数料（仮置き・未確認）').fix('BTC', P.lnBase / 1e8, '経路の基本料金（仮置き・未確認）').tu('ライトニングの送金時間');
       }
     }
+    checkTransfer(r, S === 'BTC' ? null : RAMP[A].BTC, R === 'BTC' ? null : RAMP[B].BTC);
     if (R === 'BTC') walletNode(r, '受け取る人', 'LN', B);
     else {
       const k = RAMP[B].BTC;
       if (!k) { na.push(`ビットコイン（ライトニング）：${C[B].n}でBTCを${aname(R)}に換えられる業者を想定していません`); return; }
       r.uses.add(k);
-      if (EX[k].ln) { r.node('🏢', EX[k].full, B).fix('BTC', 0, 'ライトニングで入金'); }
+      if (EX[k].ln) { r.node('🏢', EX[k].full, B).fix('BTC', 0, 'ライトニングで入金').tu('ライトニング入金の反映時間'); }
       else {
         r.need(r.amt * 1e8 >= P.boltzMin, `LN→オンチェーンのスワップは最低${P.boltzMin.toLocaleString()} sats`); r.node('🔄', 'スワップ（LN→オンチェーン）', 'net', 30, 'スワップ・承認待ち').tu('スワップにかかる時間').pct(P.boltzRev, 'スワップ手数料（Boltz' + (AUTO.has('boltzRev') ? '・自動取得' : '・未確認') + '）').fix('USD', netUSD('BTC'), 'オンチェーン手数料');
         r.node('🏢', EX[k].full, B); EX[k].dep(r, 'BTC');
@@ -723,12 +784,13 @@ function buildRoutesOnce(S, A, R, B, amt, only) {
     x.netCost = x.run.steps.filter(st2 => st2.place === 'net').reduce((t, st2) => t + st2.fees.reduce((u, f) => u + f.usd, 0), 0);
     x.min = x.run.min; x.dead = x.run.dead; x.xfers = x.run.xfers || 0;
     x.unk = [...x.run.unk]; x.tunk = [...x.run.tunk];
+    if (x.run.transferUnverified) x.note += ' <span class="warn">送付可否未確認。相手先の取引所、対応ネットワーク、口座名義などの条件を確認してください。</span>';
     if (x.unk.length || x.tunk.length) x.note += ` <span class="warn">この経路には、公式で確認できていない数字が含まれます（${[...x.unk.map(u => u.replace(/（.*$/, '')), ...x.tunk.map(t => t + 'の時間')].slice(0, 6).join('・')}${x.unk.length + x.tunk.length > 6 ? 'など' : ''}）。</span>`;
     x.via = [...new Set(x.run.steps.filter(s2 => s2.icon === '🏢' || /（.+銀行|（Chase|（Bank of|（Wells|（Citi/.test(s2.name)).map(s2 => s2.icon === '🏢' ? s2.name.replace(/（.*）/, '') : s2.name.replace(/^.*（(.*)）$/, '$1')))];
     x.unverified = !!(x.run.unknownMin && inUSD * rate.fx.JPY < 10000);
     if (x.unverified) x.note += ` <span class="warn">${[...x.run.unknownMin].join('・')}の最小注文数量は確認できていません。少額では注文できない可能性があります。</span>`;
   });
-  list.sort((a, b) => (!!a.dead - !!b.dead) || (!!a.unverified - !!b.unverified) || (b.outUSD - a.outUSD));
+  list.sort(compareRoutes);
   return { list, na };
 }
 
@@ -879,14 +941,15 @@ function mxCompare(S, R, mineKey, val) {
   const cur = val[S + '|' + R];
   if (!mineKey) return '';
   const best = val[mineKey], bestR = mineKey.split('|')[1];
-  if (bestR === R || !cur) return `<div class="mxstar"><i class="mdot"></i>${esc(aname(S))}で送るなら、今の<b>${esc(aname(R))}で受け取る</b>組み合わせが、いちばん早くて多く届きます。</div>`;
+  if (bestR === R) return `<div class="mxstar"><i class="mdot"></i>${esc(aname(S))}の受け取り候補：<b>${esc(aname(R))}</b>（${best.keep.toFixed(2)}%）</div>`;
+  if (!cur) return `<div class="mxstar"><i class="mdot"></i>受け取り候補：<b>${esc(aname(bestR))}</b>（${best.keep.toFixed(2)}%）</div>`;
   const dk = best.keep - cur.keep, dm = cur.min - best.min;
-  const faster = dm >= 5 ? `${human(dm)}早く` : '';
+  const faster = !best.tunk && !cur.tunk && dm >= 5 ? `${human(dm)}早く` : '';
   let how;
   if (dk >= 0.05) how = `約${dk.toFixed(1)}ポイント多く` + (faster ? `、しかも${faster}` : '');
-  else if (dk <= -0.05) how = `価値は約${(-dk).toFixed(1)}ポイント少ないものの、${faster || 'ほぼ同じ時間で'}`;
-  else how = `ほぼ同じ価値のまま、${faster || 'ほぼ同じ時間で'}`;
-  return `<div class="mxstar"><i class="mdot"></i>受け取るものを変えるなら：<b>${esc(aname(bestR))}</b>で受け取ると、今の${esc(aname(R))}より${how}届きます（${best.keep.toFixed(2)}%・${human(best.min)}）。</div>`;
+  else if (dk <= -0.05) how = `価値は約${(-dk).toFixed(1)}ポイント少なく、${faster || '所要時間は結果を参照して'}`;
+  else how = faster ? `ほぼ同じ価値のまま、${faster}` : 'ほぼ同じ価値で';
+  return `<div class="mxstar"><i class="mdot"></i>受け取るものを変えるなら：<b>${esc(aname(bestR))}</b>で受け取ると、今の${esc(aname(R))}より${how}届きます（${best.keep.toFixed(2)}%・${best.tunk ? '時間の一部が未確認' : human(best.min)}）。</div>`;
 }
 const shortTime = m => m < 1 ? '数秒' : m < 60 ? Math.round(m) + '分' : m < 1440 ? Math.round(m / 60) + '時間' : Math.round(m / 1440) + '日';
 const speedCls = m => m < 60 ? 'fast' : m < 1440 ? 'mid' : 'slow';
@@ -902,28 +965,33 @@ function renderMatrix(S, A, R, B, amt) {
   if (!cols.includes(R)) cols.push(R);
   const val = {};
   rows.forEach(s => cols.forEach(r => {
-    // いちばん多く届くルートを基準に、価値の差が0.3ポイント以内ならより速いルートを採用（＝早くて多い）
+    // 所要時間を確認できた候補同士で、受取率の差が0.3ポイント以内なら速い方を採用する。
     const alive = buildRoutes(s, A, r, B, usd / toUSD(s, 1)).list.filter(y => !y.dead);
     const top = alive[0];
-    const x = top ? alive.filter(y => !!y.unverified === !!top.unverified && y.keep >= top.keep - 0.3).reduce((a, b) => b.min < a.min ? b : a) : null;
-    val[s + '|' + r] = x ? { keep: x.keep, min: x.min, unv: x.unverified, unk: x.unk.length > 0, tunk: x.tunk.length > 0, name: x.short || x.name } : null;
+    const x = top && !top.tunk.length && !referenceRoute(top)
+      ? alive.filter(y => !referenceRoute(y) && !y.tunk.length && y.keep >= top.keep - 0.3).sort(compareTimes)[0]
+      : top;
+    val[s + '|' + r] = x ? { keep: x.keep, min: x.min, unv: referenceRoute(x), unk: x.unk.length > 0, tunk: x.tunk.length > 0, name: x.short || x.name } : null;
   }));
   const all = Object.values(val).filter(Boolean).map(v => v.keep);
   const okCells = Object.entries(val).filter(([k, v]) => v && cashable(k.split('|')[1], B) && !v.unv);
   const myCells = okCells.filter(([k]) => k.split('|')[0] === S);
   const myMax = Math.max(...myCells.map(([, v]) => v.keep));
-  const mine = myCells.filter(([, v]) => v.keep >= myMax - 0.3).sort((a, b) => a[1].min - b[1].min || b[1].keep - a[1].keep)[0];
+  const bestValue = myCells.find(([, value]) => value.keep === myMax);
+  const mine = bestValue && !bestValue[1].tunk
+    ? myCells.filter(([, value]) => !value.tunk && value.keep >= myMax - 0.3).sort((a, b) => a[1].min - b[1].min || b[1].keep - a[1].keep)[0]
+    : bestValue;
   const mineKey = mine && mine[0];
   const lo = Math.min(...all), hi = Math.max(...all);
   const head = cols.map(r => `<th class="${cashable(r, B) ? '' : 'nc'}" title="${esc(aname(r))}">${symBox(r)}<b>${r}${cashable(r, B) ? '' : '⚠'}</b></th>`).join('');
   const body = rows.map(s => {
-    const rowBest = Math.max(...cols.filter(r => cashable(r, B) && val[s + '|' + r]).map(r => val[s + '|' + r].keep));
+    const rowBest = Math.max(...cols.filter(r => cashable(r, B) && val[s + '|' + r] && !val[s + '|' + r].unv).map(r => val[s + '|' + r].keep));
     return `<tr><th class="rh" title="${esc(aname(s))}">${symBox(s)}<b>${s}</b></th>` + cols.map(r => {
       const v = val[s + '|' + r];
       if (!v) return '<td class="na"><span>—</span></td>';
       const t = Math.max(0, Math.min(1, (v.keep - 97) / 3));
-      const cls = [s === S && r === R ? 'now' : '', s + '|' + r === mineKey ? 'mine' : '', v.keep === rowBest && cashable(r, B) ? 'best' : '', cashable(r, B) ? '' : 'nc', v.unv ? 'unv' : ''].join(' ');
-      return `<td class="${cls}" style="--t:${t.toFixed(2)}"><button data-s="${s}" data-r="${r}" title="${esc(aname(s))}→${esc(aname(r))}：${v.keep.toFixed(2)}%・${human(v.min)}（${esc(v.name)}）"><span class="mk">${(Math.floor(v.keep * 10 + 1e-9) / 10).toFixed(1)}${v.unk || v.unv ? '<sup>※</sup>' : ''}</span><span class="mt ${speedCls(v.min)}">${shortTime(v.min)}${v.tunk ? '?' : ''}</span></button></td>`;
+      const cls = [s === S && r === R ? 'now' : '', s + '|' + r === mineKey ? 'mine' : '', !v.unv && v.keep === rowBest && cashable(r, B) ? 'best' : '', cashable(r, B) ? '' : 'nc', v.unv ? 'unv' : ''].join(' ');
+      return `<td class="${cls}" style="--t:${t.toFixed(2)}"><button data-s="${s}" data-r="${r}" title="${esc(aname(s))}→${esc(aname(r))}：${v.keep.toFixed(2)}%・${human(v.min)}（${esc(v.name)}）"><span class="mk">${(Math.floor(v.keep * 10 + 1e-9) / 10).toFixed(1)}${v.unk || v.unv ? '<sup>※</sup>' : ''}</span><span class="mt ${v.tunk ? '' : speedCls(v.min)}">${shortTime(v.min)}${v.tunk ? '?' : ''}</span></button></td>`;
     }).join('') + '</tr>';
   }).join('');
   $('alt').innerHTML = `<section class="sec">
@@ -934,7 +1002,7 @@ function renderMatrix(S, A, R, B, amt) {
       <tbody>${body}</tbody>
     </table></div>
     ${mxCompare(S, R, mineKey, val)}
-    <p class="fine">縦は送る人の手元にあるもの（すでに持っている前提）、横は受け取る人の手元に届くもの。色は届く価値の絶対値で、100%に近いほど濃く、97%以下は薄いままです。時間の文字が紫のものは1時間以内に届きます。<b>※</b>は公式で確認できていない数字を含むもの、時間の<b>?</b>は時間の一部が確認できていないものです（どれが未確認かは各ルートの詳細と「数字の根拠」に書いています）。取引所が暗号資産を出庫する処理の時間は、多くの取引所が公表していないため入れていません。黄色い点は上の文で挙げた組み合わせです。価値の差が0.3ポイント以内なら速いルートで表示しています。<b>太字</b>はその行でいちばん多く届く組み合わせ、枠つきが今の選択。⚠は${esc(C[B].n)}で現金に換えにくいものです。マスをタップするとその組み合わせのルートを表示します。</p>
+    <p class="fine">縦は送る人の手元にあるもの（すでに持っている前提）、横は受け取る人の手元に届くもの。色は届く価値の絶対値で、100%に近いほど濃く、97%以下は薄いままです。時間の文字が紫のものは1時間以内に届きます。<b>※</b>は公式で確認できていない数字を含むもの、時間の<b>?</b>は時間の一部が確認できていないものです（どれが未確認かは各ルートの詳細と「数字の根拠」に書いています）。取引所が暗号資産を出庫する処理の時間は、多くの取引所が公表していないため入れていません。黄色い点は上の文で挙げた組み合わせです。時間を確認できた候補同士で価値の差が0.3ポイント以内なら速いルートを選びます。<b>太字</b>はその行でいちばん多く届く組み合わせ、枠つきが今の選択。⚠は${esc(C[B].n)}で現金に換えにくいものです。マスをタップするとその組み合わせのルートを表示します。</p>
   </section>`;
   $('alt').querySelectorAll('.mx button').forEach(b => b.onclick = () => {
     const s2 = b.dataset.s;
@@ -973,15 +1041,17 @@ function calc() {
 
   const { list, na } = buildRoutes(S, A, R, B, amt);
   const alive = list.filter(x => !x.dead);
-  const best = alive[0];
-  const fastest = alive.length ? alive.reduce((a, b) => a.min <= b.min ? a : b) : null;
-  let est = best ? `<div><span class="estl">${esc(aname(R))}で受け取るなら、いちばん得なルートで</span><b>${withLocal(best.outAsset, best.outAmt)}</b><div class="keep">送った価値の <b>${best.keep.toFixed(2)}%</b> が届く・${best.name}経由</div>${best.unverified ? `<div class="keep warn">※ ${esc((best.via || []).join('・'))}の最低額を確認できていません。この金額では実際には送れない可能性があります。</div>` : ''}</div>` : `<div class="estl">この金額で${esc(aname(R))}を届けられるルートはありません。下の「使えない理由」を確認してください。</div>`;
+  const rated = alive.filter(x => !referenceRoute(x));
+  const best = rated[0];
+  const estimate = best || alive[0];
+  const fastest = rated.filter(x => !x.tunk.length).sort(compareTimes)[0];
+  let est = estimate ? `<div><span class="estl">${esc(aname(R))}で受け取るなら、${best ? 'いちばん得なルートで' : '参考試算'}</span><b>${withLocal(estimate.outAsset, estimate.outAmt)}</b><div class="keep">送った価値の <b>${estimate.keep.toFixed(2)}%</b> が届く・${estimate.name}経由</div>${estimate.run.transferUnverified ? '<div class="keep warn">送付可否未確認</div>' : ''}${estimate.run.bookFallback ? '<div class="keep warn">BTCの板が利用できないため参考価格で計算</div>' : ''}${estimate.unverified ? `<div class="keep warn">※ ${esc((estimate.via || []).join('・'))}の最低額を確認できていません。この金額では実際には送れない可能性があります。</div>` : ''}</div>` : `<div class="estl">この金額で${esc(aname(R))}を届けられるルートはありません。下の「使えない理由」を確認してください。</div>`;
   est += cashWarn(R, B);
   $('bestEst').innerHTML = est;
   renderAlt(S, A, R, B, amt);
 
   const sorted = st.sort === 'fast'
-    ? [...list].sort((a, b) => (a.dead - b.dead) || (a.min - b.min) || (b.outUSD - a.outUSD))
+    ? [...list].sort((a, b) => (!!a.dead - !!b.dead) || (referenceRoute(a) - referenceRoute(b)) || compareTimes(a, b) || (b.outUSD - a.outUSD))
     : list;
   const q = `${C[A].f} ${C[A].n}の${aname(S)} <b>${withLocal(S, amt)}</b> <span class="qarr">→</span> ${C[B].f} ${C[B].n}で${aname(R)}を受け取る`;
   let h = `<section class="sec">
@@ -1010,6 +1080,8 @@ function routeCard(x, rank, open, best, fastest, S, amt) {
   if (x === best) badges.push('<span class="badge b-cheap">安</span>');
   if (x === fastest) badges.push('<span class="badge b-fast">早</span>');
   badges.push(KB[x.kind]);
+  if (x.run.transferUnverified) badges.push('<span class="badge b-warn">送付可否未確認</span>');
+  if (x.run.bookFallback) badges.push('<span class="badge b-warn">BTC板の参考試算</span>');
   if (x.unverified) badges.push('<span class="badge b-warn">最低額が未確認</span>');
   if (x.unk && x.unk.length) badges.push('<span class="badge b-warn">未確認の数字あり</span>');
   const stops = x.run.steps;
@@ -1024,7 +1096,7 @@ function routeCard(x, rank, open, best, fastest, S, amt) {
       <span class="rc-main">
         <span class="rc-name">${x.name}${badges.join('')}</span>
         ${x.via && x.via.length ? `<span class="rc-via">使う会社：${x.via.map(esc).join(' → ')}</span>` : ''}
-        <span class="rc-kv"><span>手数料 <b class="cost">${fmtCost(x.costUSD)}</b></span><span>${human(x.min)}${x.tunk && x.tunk.length ? '<i class="q" title="時間の一部が未確認">?</i>' : ''}</span><span>両替 ${x.xfers}回</span></span>
+        <span class="rc-kv"><span>${x.run.usedBtcBook ? '差引コスト' : '手数料'} <b class="cost">${fmtCost(x.costUSD)}</b></span><span>${human(x.min)}${x.tunk && x.tunk.length ? '<i class="q" title="時間の一部が未確認">?</i>' : ''}</span><span>両替 ${x.xfers}回</span></span>
       </span>
       <span class="rc-get"><small>相手に届く</small><b>${x.dead ? '<span class="warn">届かない</span>' : withLocal(x.outAsset, x.outAmt)}</b><small>価値の${x.dead ? 0 : x.keep.toFixed(2)}%</small></span>
     </button>
@@ -1041,10 +1113,12 @@ function flowHTML(x, S, amt) {
       const cls = f.usd === 0 ? 'free' : f.kind === 'fx' ? 'fx' : '';
       return `<div class="fee ${cls}"><span>${esc(f.label)}</span><span class="fv">${f.usd === 0 ? '無料' : '−' + fmtCost(f.usd)}</span></div>`;
     }).join('');
+    const trade = s.btcTrade;
+    const book = trade ? `<div class="after">BTC板の平均約定価格：${fmt(trade.currency, trade.avg)} / BTC（${timeAgo(trade.updatedAt)}）<br>参考相場との差：${trade.valueChange < 0 ? '−' : '+'}${fmtCost(Math.abs(trade.valueChange))}</div>` : '';
     let body;
     if (s.person === 's') body = `<div class="after">手元から送り出す：<b>${withLocal(S, amt)}</b></div>`;
     else if (s.person === 'r') body = x.dead ? '<div class="after warn">手数料で途中で残高がなくなり、届きません</div>' : `<div class="handed">相手の手元に届く：<b>${withLocal(s.after.asset, s.after.amt)}</b></div>`;
-    else body = (fees ? `<div class="fees">${fees}</div>` : '') + (s.after ? `<div class="after">ここを出る時点：<b>${withLocal(s.after.asset, s.after.amt)}</b></div>` : '');
+    else body = book + (fees ? `<div class="fees">${fees}</div>` : '') + (s.after ? `<div class="after">ここを出る時点：<b>${withLocal(s.after.asset, s.after.amt)}</b></div>` : '');
     h += `<div class="step">
       <div class="dot ${s.person ? 'p' + s.person : s.place}">${s.person ? PERSON : s.icon}</div>
       <div class="sbody">
@@ -1053,7 +1127,7 @@ function flowHTML(x, S, amt) {
       </div>
     </div>`;
   });
-  if (!x.dead && x.costUSD > 0) {
+  if (!x.dead && !x.run.usedBtcBook && x.costUSD > 0) {
     const share = Math.min(100, x.netCost / x.costUSD * 100);
     h += `<div class="note">コスト ${fmtCost(x.costUSD)} のうち、国をまたいで運ぶ部分（ブロックチェーン・ライトニング・中継銀行など）は <b>${fmtCost(x.netCost)}</b>（${share.toFixed(0)}%）。残りは両端の取引所・銀行での両替や入出金の費用です。</div>`;
   }
@@ -1081,7 +1155,7 @@ function renderAssume() {
     ・日本円の出金：SBI VCトレードは最大3営業日（公式）。PayPal日本の標準振替は3〜6営業日（${link('https://www.paypal.com/jp/cshelp/article/paypal%E3%82%A2%E3%82%AB%E3%82%A6%E3%83%B3%E3%83%88%E3%81%8B%E3%82%89%E8%B3%87%E9%87%91%E3%82%92%E5%BC%95%E3%81%8D%E5%87%BA%E3%81%99%E3%81%AB%E3%81%AF%E3%81%A9%E3%81%86%E3%81%99%E3%82%8C%E3%81%B0%E3%82%88%E3%81%84%E3%81%A7%E3%81%99%E3%81%8B-help394', 'PayPal')}）。銀行の海外送金・ACH・各取引所の入出金の日数は<span class="ng">未確認</span>の目安です。
     </div></div>`;
   h += `<div class="agroup">自動で取得している数字</div>
-    <div class="srow"><div class="src">為替（ExchangeRate-API）、暗号資産・TRXの価格（CoinGecko）、BTCの手数料率（mempool.space）、イーサリアム・Base・Polygonのガス価格（公開ノード）、取引所の板の買値・売値（bitbank・Coinbase・Kraken・GMOコイン・bitFlyer・Coincheck・Upbit・Bithumbの公開API）、Boltzのスワップ手数料と最低額（Boltz API）。6時間ごとに更新します。取得できなかった項目は上の値を使います。</div></div>`;
+    <div class="srow"><div class="src">為替（ExchangeRate-API）、暗号資産・TRXの価格（CoinGecko）、BTCの手数料率（mempool.space）、イーサリアム・Base・Polygonのガス価格（公開ノード）、取引所の板の買値・売値（bitbank・Coinbase・Kraken・GMOコイン・bitFlyer・Coincheck・Upbit・Bithumbの公開API）、Boltzのスワップ手数料と最低額（Boltz API）。6時間ごとに更新します。Coinbase・bitbank・UpbitのBTCは12時間以内の板から平均約定価格を計算します。使える板がないときは参考試算になります。取得できなかったその他の項目は上の値を使います。</div></div>`;
   g.innerHTML = h;
   g.querySelectorAll('input').forEach(inp => inp.oninput = () => { P[inp.dataset.k] = +inp.value || 0; calc(); });
 }
@@ -1114,6 +1188,7 @@ function applyData(j) {
     ['BTC', 'ETH', 'SOL', 'XRP'].forEach(k => { const v = +j.prices[k]; if (v > 0) rate[k] = v; });
     src.prices = { at: j.prices.updatedAt };
   }
+  if (j.btcBooks) BTC_BOOKS = j.btcBooks;
   if (j.spreads) { SPREAD_LIVE = j.spreads; src.spreads = { at: j.spreads.updatedAt }; }
   if (j.prices && +j.prices.TRX > 0) rate.TRX = +j.prices.TRX;
   if (j.boltz) {
