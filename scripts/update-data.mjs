@@ -108,6 +108,45 @@ async function main() {
   }
   if (Object.keys(spreads).length) { spreads.updatedAt = now(); out.spreads = spreads; }
 
+  // 失敗時は取引所ごとに前回の板と取得時刻を残す。
+  const btcBooks = { ...prev.btcBooks };
+  const btcSources = [
+    ['cb', 'https://api.exchange.coinbase.com/products/BTC-USD/book?level=2', j => {
+      if (j.auction_mode) throw new Error('auction mode');
+      return [j.bids, j.asks, j.time];
+    }],
+    ['bitbank', 'https://public.bitbank.cc/btc_jpy/depth', j => {
+      const d = j.data;
+      if (j.success !== 1 || (d.market_type && d.market_type !== 'NORMAL')) throw new Error('market unavailable');
+      return [d.bids, d.asks, d.timestamp];
+    }],
+    ['upbit', 'https://api.upbit.com/v1/orderbook?markets=KRW-BTC', j => {
+      const { orderbook_units: rows, timestamp } = j[0];
+      return [
+        rows.map(row => [row.bid_price, row.bid_size]),
+        rows.map(row => [row.ask_price, row.ask_size]),
+        timestamp,
+      ];
+    }],
+  ];
+  await Promise.all(btcSources.map(async ([key, url, parse]) => {
+    try {
+      const [rawBids, rawAsks, stamp] = parse(await getJSON(url));
+      const levels = (rows, direction) => rows
+        .map(([price, qty]) => [+price, +qty])
+        .filter(([price, qty]) => Number.isFinite(price) && price > 0 && Number.isFinite(qty) && qty > 0)
+        .sort((a, b) => direction * (a[0] - b[0]))
+        .slice(0, 100);
+      const bids = levels(rawBids, -1), asks = levels(rawAsks, 1);
+      if (!bids.length || !asks.length || bids[0][0] >= asks[0][0]) throw new Error('invalid order book');
+      const at = stamp == null ? new Date() : new Date(stamp);
+      if (!Number.isFinite(at.getTime())) throw new Error('invalid order book timestamp');
+      btcBooks[key] = { bids, asks, updatedAt: at.toISOString() };
+      log.push(`BTC book ${key} ok`);
+    } catch (e) { log.push(`BTC book ${key} NG: ${e.message}`); }
+  }));
+  if (Object.keys(btcBooks).length) out.btcBooks = btcBooks;
+
   // 6) Boltz のスワップ手数料と最低額（BTC⇔ライトニング）
   try {
     const sub = await getJSON('https://api.boltz.exchange/v2/swap/submarine');
