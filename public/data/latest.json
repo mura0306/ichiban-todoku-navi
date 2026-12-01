@@ -1,6 +1,6 @@
 {
   "note": "GitHub Actions（.github/workflows/update-data.yml）が初回実行されると、ここに最新の為替・価格・手数料が入ります。",
-  "generatedAt": "2026-12-01T04:50:40.711Z",
+  "generatedAt": "2026-12-01T04:52:29.111Z",
   "fx": {
     "base": "USD",
     "rates": {
@@ -175,13 +175,13 @@
     "source": "https://www.exchangerate-api.com"
   },
   "prices": {
-    "BTC": 60394,
-    "ETH": 1697.09,
-    "SOL": 73.48,
-    "XRP": 0.951067,
-    "TRX": 0.287188,
-    "POL": 0.076249,
-    "updatedAt": "2026-12-01T04:50:41.389Z",
+    "BTC": 60392,
+    "ETH": 1696.87,
+    "SOL": 73.47,
+    "XRP": 0.950512,
+    "TRX": 0.287162,
+    "POL": 0.076228,
+    "updatedAt": "2026-12-01T04:52:29.697Z",
     "source": "https://www.coingecko.com"
   },
   "btcFee": {
@@ -189,63 +189,63 @@
     "halfHourFee": 4,
     "hourFee": 1,
     "economyFee": 1,
-    "updatedAt": "2026-12-01T04:50:41.667Z",
+    "updatedAt": "2026-12-01T04:52:30.046Z",
     "source": "https://mempool.space"
   },
   "gas": {
-    "ethTransferUsd": 0.006315,
-    "ethTransferUsdGwei": 0.1772,
+    "ethTransferUsd": 0.00578,
+    "ethTransferUsdGwei": 0.1622,
     "baseErc20Usd": 0.002,
     "baseErc20UsdGwei": 0.006,
-    "polygonErc20Usd": 0.001388,
-    "polygonErc20UsdGwei": 279.9879,
-    "updatedAt": "2026-12-01T04:50:42.094Z"
+    "polygonErc20Usd": 0.001357,
+    "polygonErc20UsdGwei": 273.9169,
+    "updatedAt": "2026-12-01T04:52:30.450Z"
   },
   "spreads": {
     "bitbank": {
-      "BTC": 0.0082,
+      "BTC": 0.0005,
       "ETH": 0.0002,
       "XRP": 0.0003,
-      "SOL": 0.0102
+      "SOL": 0.0072
     },
     "cb": {
       "BTC": 0,
-      "ETH": 0.0003,
+      "ETH": 0.0065,
       "XRP": 0.0105,
-      "SOL": 0.0068,
+      "SOL": 0.0136,
       "USDT": 0.0005
     },
     "kraken": {
       "BTC": 0.0001,
-      "ETH": 0.0056,
+      "ETH": 0.0003,
       "XRP": 0.0037,
       "SOL": 0.0068
     },
     "gmo": {
-      "BTC": 0,
-      "ETH": 0.0179,
-      "XRP": 0.0218
+      "BTC": 0.001,
+      "ETH": 0.0004,
+      "XRP": 0.0102
     },
     "bf": {
-      "BTC": 0.0167
+      "BTC": 0.0131
     },
     "coincheck": {
-      "BTC": 0.0049
+      "BTC": 0.009
     },
     "upbit": {
-      "BTC": 0.0062,
-      "ETH": 0.0439,
+      "BTC": 0.0006,
+      "ETH": 0.0219,
       "XRP": 0.0392,
       "SOL": 0.0507,
       "USDT": 0.0373
     },
     "bithumb": {
-      "BTC": 0.0074,
+      "BTC": 0.0117,
       "ETH": 0.0219,
       "XRP": 0.0392,
       "SOL": 0.0253,
-      "USDT": 0.0372
+      "USDT": 0.0373
     },
-    "updatedAt": "2026-12-01T04:50:46.783Z"
+    "updatedAt": "2026-12-01T04:52:35.655Z"
   }
 }
